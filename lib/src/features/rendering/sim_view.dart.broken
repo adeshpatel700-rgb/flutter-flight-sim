@@ -1,0 +1,442 @@
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:vector_math/vector_math_64.dart' as v64;
+import '../aircraft/aircraft_controller.dart';
+import '../aircraft/aircraft.dart';
+import '../world/terrain.dart';
+import '../audio/audio_controller.dart';
+import '../input/input_manager.dart';
+import '../input/input_config.dart';
+import '../input/touch_handler.dart';
+import 'pause_menu.dart';
+import 'cockpit_hud.dart';
+import 'enhanced_renderer.dart';
+import 'camera_system.dart';
+
+class SimView extends ConsumerStatefulWidget {
+  const SimView({super.key});
+
+  @override
+  ConsumerState<SimView> createState() => _SimViewState();
+}
+
+class _SimViewState extends ConsumerState<SimView>
+    with SingleTickerProviderStateMixin {
+  late AnimationController _repaintController;
+  late InputManager _inputManager;
+  final _terrain = Terrain();
+  bool _isPaused = false;
+
+  @override
+  void initState() {
+    super.initState();
+    
+    // Initialize input system
+    _inputManager = InputManager(InputConfig());
+    
+    // Drive the repaint loop at 60fps (vsync)
+    _repaintController = AnimationController(
+      vsync: this,
+      duration: const Duration(days: 1),
+    )..repeat();
+  }
+
+  @override
+  void dispose() {
+    _repaintController.dispose();
+    _inputManager.dispose();
+    super.dispose();
+  }
+
+  void _togglePause() {
+    setState(() {
+      _isPaused = !_isPaused;
+      if (_isPaused) {
+        _repaintController.stop();
+      } else {
+        _repaintController.repeat();
+      }
+    });
+  }
+
+  @override
+  void dispose() {
+    _repaintController.dispose();
+    _inputManager.dispose();
+    super.dispose();
+  }
+
+  void _togglePause() {
+    setState(() {
+      _isPaused = !_isPaused;
+      if (_isPaused) {
+        _repaintController.stop();
+      } else {
+        _repaintController.repeat();
+      }
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final controller = ref.watch(aircraftControllerProvider);
+    final audio = ref.watch(audioControllerProvider);
+    final cameraSystem = controller.cameraSystem;
+
+    // Apply input to aircraft
+    if (!_isPaused) {
+      _inputManager.update(controller.aircraft);
+      final controls = _inputManager.getControls();
+      
+      // Update aircraft controls from input
+      controller.setControlInput(
+        controls.pitch,
+        controls.roll,
+        controls.yaw,
+        controls.throttle,
+      );
+
+      // Handle button presses
+      final buttons = _inputManager.getButtonStates();
+      if (buttons.flapsPressed && buttons.flapsJustPressed) {
+        controller.cycleFlaps();
+      }
+      if (buttons.gearPressed && buttons.gearJustPressed) {
+        controller.toggleGear();
+      }
+      if (buttons.cameraPressed && buttons.cameraJustPressed) {
+        controller.toggleCamera();
+      }
+
+      // Update audio based on aircraft state
+      final aircraft = controller.aircraft;
+      audio.updateEngineSound(aircraft.throttle, aircraft.airspeed * 100);
+      audio.updateWindSound(aircraft.airspeed);
+      audio.updateStallWarning(aircraft.attackAngle, 15.0); // ~15° critical AoA
+    }
+
+    return Scaffold(
+      backgroundColor: Colors.black,
+      body: RawKeyboardListener(
+        focusNode: FocusNode()..requestFocus(),
+        autofocus: true,
+        onKey: (event) {
+          if (!_isPaused) {
+            _inputManager.keyboardHandler.handleKeyEvent(event);
+          }
+        },
+        child: Stack(
+          fit: StackFit.expand,
+          children: [
+            // 3D Viewport with enhanced rendering
+            AnimatedBuilder(
+              animation: _repaintController,
+              builder: (context, child) {
+                return CustomPaint(
+                  painter: EnhancedAircraftPainter(
+                    controller.aircraft,
+                    _terrain,
+                    cameraSystem,
+                  ),
+                  size: Size.infinite,
+                );
+              },
+            ),
+
+            // Touch input overlay (for mobile)
+            if (!_isPaused && _inputManager.currentMode == InputMode.touch)
+              Positioned(
+                left: 20,
+                bottom: 100,
+                child: VirtualJoystick(
+                  onUpdate: (dx, dy) {
+                    _inputManager.touchHandler.pitch = dy;
+                    _inputManager.touchHandler.roll = dx;
+                  },
+                ),
+              ),
+
+            // Cockpit instruments (when in cockpit view)
+            if (!_isPaused && cameraSystem.mode == CameraMode.cockpit)
+              Positioned.fill(
+                child: CockpitHUD(aircraft: controller.aircraft),
+              ),
+
+            // HUD & Control Overlay
+            if (!_isPaused) ...[
+              Positioned(top: 40, left: 20, child: _buildTelemetry(controller)),
+              
+              // Input mode indicator
+              Positioned(
+                top: 40,
+                right: 80,
+                child: Container(
+                  padding: const EdgeInsets.all(8),
+                  decoration: BoxDecoration(
+                    color: Colors.black54,
+                    borderRadius: BorderRadius.circular(4),
+                  ),
+                  child: Text(
+                    'Input: ${_inputManager.currentMode.name.toUpperCase()}',
+                    style: const TextStyle(color: Colors.white, fontSize: 12),
+                  ),
+                ),
+              ),
+
+              // Pause Button
+              Positioned(
+                top: 40,
+                right: 20,
+                child: IconButton(
+                  icon: const Icon(Icons.pause, color: Colors.white),
+                  onPressed: _togglePause,
+                ),
+              ),
+              
+              // Simplified controls
+              Positioned(
+                bottom: 20,
+                right: 20,
+                child: _buildQuickControls(controller),
+              ),
+            ],
+
+            // Pause Menu Overlay
+            if (_isPaused) PauseMenu(onResume: _togglePause),
+          ],
+        )     child: _buildControls(controller),
+            ),
+            // Pause Button
+            Positioned(
+              top: 40,
+              right: 20,
+              child: IconButton(
+                icon: const Icon(Icons.pause, color: Colors.white),
+                onPressed: _togglePause,
+              ),
+            ),
+          ],
+
+          // Pause Menu Overlay
+          if (_isPaused) PauseMenu(onResume: _togglePause),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildTelemetry(AircraftController controller) {
+    final a = controller.aircraft;
+    final speedKts = (a.airspeed * 1.94384).toStringAsFixed(1);
+    final altFt = (a.altitude * 3.28084).toStringAsFixed(0);
+    final climb = (a.velocity.y * 60 * 3.28084).toStringAsFixed(0); // ft/min
+
+    return Container(
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: Colors.black.withOpacity(0.6),
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(color: Colors.greenAccent.withOpacity(0.3)),
+      ),
+      child: DefaultTextStyle(
+        style: const TextStyle(
+          color: Colors.greenAccent,
+          fontFamily: 'monospace',
+          fontSize: 14,
+          fontWeight: FontWeight.bold,
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text("ALT: $altFt ft"),
+            Text("SPD: $speedKts kts"),
+            Text("V/S: $climb ft/min"),
+            Text("THR: ${(a.throttle * 100).toStringAsFixed(0)}%"),
+            if (a.gear > 0.5) const Text("GEAR: DOWN", style: TextStyle(color: Colors.green)),
+            if (a.flaps > 0) Text("FLAPS: ${(a.flaps * 30).toInt()}°"),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildQuickControls(AircraftController controller) {
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        // Camera Toggle
+        FloatingActionButton(
+          heroTag: "cam",
+          mini: true,
+          onPressed: controller.toggleCamera,
+          backgroundColor: Colors.blue.withOpacity(0.7),
+          child: const Icon(Icons.videocam),
+        ),
+        const SizedBox(height: 8),
+
+        // Gear
+        FloatingActionButton(
+          heroTag: "gear",
+          mini: true,
+          onPressed: controller.toggleGear,
+          backgroundColor: controller.aircraft.gear > 0.5
+              ? Colors.green.withOpacity(0.7)
+              : Colors.grey.withOpacity(0.7),
+          child: const Icon(Icons.flight_land),
+        ),
+        const SizedBox(height: 8),
+
+        // Flaps
+        FloatingActionButton(
+          heroTag: "flaps",
+          mini: true,
+          onPressed: controller.cycleFlaps,
+          backgroundColor: Colors.orange.withOpacity(0.7),
+          child: Text(
+            "F${(controller.aircraft.flaps * 30).toInt()}",
+            style: const TextStyle(fontWeight: FontWeight.bold),
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+class WorldPainter extends CustomPainter {
+  WorldPainter(this.aircraft, this.viewMatrix);
+  final Aircraft aircraft;
+  final v64.Matrix4 viewMatrix;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    // Aspect Ratio
+    final aspectRatio = size.width / size.height;
+
+    // Projection Matrix
+    final projMatrix = v64.makePerspectiveMatrix(
+      v64.radians(60),
+      aspectRatio,
+      1.0,
+      10000.0,
+    );
+
+    final viewProj = projMatrix * viewMatrix;
+
+    // Helper to project 3D point to 2D screen
+    Offset? project(v64.Vector3 v) {
+      final v4 = v64.Vector4(v.x, v.y, v.z, 1.0);
+      final clipped = viewProj * v4;
+      if (clipped.w <= 0) return null; // Behind near plane
+
+      final ndc = v64.Vector3(clipped.x / clipped.w, clipped.y / clipped.w, 0);
+
+      final x = (ndc.x + 1) * 0.5 * size.width;
+      final y = (1 - ndc.y) * 0.5 * size.height;
+      return Offset(x, y);
+    }
+
+    // Draw Terrain
+    final terrainPaint = Paint()
+      ..color = Colors.green.withOpacity(0.3)
+      ..strokeWidth = 1
+      ..style = PaintingStyle.stroke;
+
+    // Grid size
+    const gridSize = 200.0; // Larger grid for performance
+    const gridRadius = 15; // 3km radius
+
+    final camX = aircraft.position.x;
+    final camZ = aircraft.position.z;
+
+    final startX =
+        (camX / gridSize).floor() * gridSize - (gridRadius * gridSize);
+    final startZ =
+        (camZ / gridSize).floor() * gridSize - (gridRadius * gridSize);
+
+    for (var i = 0; i <= gridRadius * 2; i++) {
+      for (var j = 0; j <= gridRadius * 2; j++) {
+        final x = startX + i * gridSize;
+        final z = startZ + j * gridSize;
+        final y = Terrain.getHeight(x, z);
+
+        final p1 = project(v64.Vector3(x, y, z));
+        if (p1 == null)
+          continue; // Optimization: don't project neighbors if this point is clipped (rough check)
+
+        // Connect to neighbor X
+        if (i < gridRadius * 2) {
+          final x2 = startX + (i + 1) * gridSize;
+          final z2 = z;
+          final y2 = Terrain.getHeight(x2, z2);
+          final p2 = project(v64.Vector3(x2, y2, z2));
+          if (p2 != null) canvas.drawLine(p1, p2, terrainPaint);
+        }
+
+        // Connect to neighbor Z
+        if (j < gridRadius * 2) {
+          final x3 = x;
+          final z3 = startZ + (j + 1) * gridSize;
+          final y3 = Terrain.getHeight(x3, z3);
+          final p3 = project(v64.Vector3(x3, y3, z3));
+          if (p3 != null) canvas.drawLine(p1, p3, terrainPaint);
+        }
+      }
+    }
+
+    // Draw Aircraft
+    // Fuselage Points (Local)
+    final nose = v64.Vector3(0, 0, -4.0);
+    final tail = v64.Vector3(0, 0, 4.0);
+    final rWing = v64.Vector3(5, 0, 0);
+    final lWing = v64.Vector3(-5, 0, 0);
+    final top = v64.Vector3(0, 2, 0);
+
+    // Transform to World
+    v64.Vector3 t(v64.Vector3 local) =>
+        aircraft.position + aircraft.orientation.rotate(local);
+
+    final pNose = project(t(nose));
+    final pTail = project(t(tail));
+    final pRW = project(t(rWing));
+    final pLW = project(t(lWing));
+    final pTop = project(t(top));
+
+    final planePaint = Paint()
+      ..color = Colors.amber
+      ..strokeWidth = 2
+      ..style = PaintingStyle.stroke;
+
+    if (pNose != null &&
+        pTail != null &&
+        pRW != null &&
+        pLW != null &&
+        pTop != null) {
+      final path = Path();
+      // Fuselage
+      path.moveTo(pNose.dx, pNose.dy);
+      path.lineTo(pTop.dx, pTop.dy);
+      path.lineTo(pTail.dx, pTail.dy);
+      path.lineTo(pNose.dx, pNose.dy);
+
+      // Wings
+      path.moveTo(pRW.dx, pRW.dy);
+      path.lineTo(pTop.dx, pTop.dy);
+      path.lineTo(pLW.dx, pLW.dy);
+      path.lineTo(pRW.dx, pRW.dy);
+
+      // Horizontal Stab
+      final hStabL = project(t(v64.Vector3(-2, 0, 3.5)));
+      final hStabR = project(t(v64.Vector3(2, 0, 3.5)));
+      if (hStabL != null && hStabR != null) {
+        path.moveTo(hStabL.dx, hStabL.dy);
+        path.lineTo(pTail.dx, pTail.dy);
+        path.lineTo(hStabR.dx, hStabR.dy);
+      }
+
+      canvas.drawPath(path, planePaint);
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant WorldPainter oldDelegate) => true;
+}
